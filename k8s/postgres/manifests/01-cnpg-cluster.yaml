@@ -11,9 +11,11 @@
 # по нодам (встроенный механизм CNPG по kubernetes.io/hostname — как в
 # референсе UnionApp/k8s/langfuse/manifests/02-cnpg-cluster.yaml).
 #
-# Ресурсы PG осознанно скромные (requests 256Mi/100m, shared_buffers 128MB):
-# узкое место маленького кластера — не PG. Поднять до референсных значений
-# (512Mi/150m, shared_buffers 256MB) — при росте объёма данных/нагрузки.
+# Ресурсы PG подняты 2026-11-28 после crash-loop: instance manager
+# не успевал отвечать на liveness-пробы (:8000), kubelet убивал поды
+# каждые ~10 минут при памяти контейнера у лимита 512Mi (см. PR).
+# shared_buffers оставлен 128MB — поднимать вместе с effective_cache_size,
+# когда данные перестанут помещаться в память.
 # =============================================================================
 
 apiVersion: postgresql.cnpg.io/v1
@@ -65,11 +67,11 @@ spec:
 
   resources:
     requests:
-      memory: "256Mi"
+      memory: "512Mi"
       cpu: "100m"
     limits:
-      memory: "512Mi"
-      cpu: "500m"
+      memory: "1Gi"
+      cpu: "1"
 
   bootstrap:
     initdb:
