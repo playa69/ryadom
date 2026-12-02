@@ -28,8 +28,8 @@
 
 Прошедшие сутки закрываются снимком в 00:15 МСК в собственную базу дашборда и дальше не
 пересчитываются; пробелы досчитываются catch-up'ом ограниченными окнами. Текущие сутки снимком не
-закрываются: страница и JSON считают их предварительно из сырых источников при пересчёте (кэш не
-дольше часа) и в daily_metrics не пишут. Первый известный день для new_users текущих суток при этом
+закрываются: их предварительные метрики считает фоновое обновление кэша и в daily_metrics не пишет.
+Первый известный день для new_users текущих суток при этом
 считается по всей истории конкурса: трассы Langfuse сворачиваются постранично (страницы в памяти не
 накапливаются), а не читаются окном одного дня. Сырые источники — базы agent и app (только чтение) и API
 Langfuse. Наружу уходят только суммы: ни текстов, ни идентификаторов людей сервис не отдаёт.
@@ -47,6 +47,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -58,6 +59,7 @@ log = logging.getLogger("dashboard")
 MSK = timezone(timedelta(hours=3))  # в Москве нет перехода на летнее время с 2014 года
 CONTEST_START = date(2026, 11, 5)  # фиксированная левая граница периода — начало конкурса
 CACHE_SECONDS = 3600
+CACHE_RETRY_SECONDS = 60
 FAILED_LOGINS_PER_MINUTE = 10
 ACTIVE_THRESHOLD = 10  # daily_active_account: «строго больше 10 сообщений за сутки»
 CLOSE_HOUR, CLOSE_MINUTE = 0, 15  # закрытие суток по Москве: запас на опоздавший трейсинг
@@ -532,11 +534,22 @@ def langfuse_first_turns(host: str, public_key: str, secret_key: str,
     return first
 
 
+@contextmanager
+def measure_source(source: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        log.info("чтение метрик: источник=%s, длительность=%.2f с", source, time.monotonic() - started)
+
+
 def collect_raw(since: datetime, until: datetime) -> dict:
     """Сырые данные для снимков за [since, until): базы agent и app (чтение) и Langfuse."""
-    raw = query_agent_db(os.environ["DIALOG_DATABASE_URL"], since, until)
-    raw.update(query_app_db(os.environ["APP_DATABASE_URL"]))
-    raw.update(query_langfuse(*_langfuse_config(), since, until))
+    with measure_source("postgres.raw"):
+        raw = query_agent_db(os.environ["DIALOG_DATABASE_URL"], since, until)
+        raw.update(query_app_db(os.environ["APP_DATABASE_URL"]))
+    with measure_source("langfuse.current_activity"):
+        raw.update(query_langfuse(*_langfuse_config(), since, until))
     return raw
 
 
@@ -819,6 +832,10 @@ def build_report(days: list[date], snapshots: Mapping[str, dict], computed_at: d
     }
 
 
+class PreviousDayPending(Exception):
+    """Снимок вчерашних суток ещё формируется."""
+
+
 def compute_report(now: datetime) -> dict:
     """Отчёт: прошедшие сутки — только неизменяемые снимки, текущие — предварительный расчёт из сырых источников.
 
@@ -829,41 +846,57 @@ def compute_report(now: datetime) -> dict:
     по трейсингу и говоривший раньше, ошибочно стал бы «новым» сегодня и раздул бы total_users."""
     days = period_days(now)
     store = PgSnapshotStore(os.environ["DASHBOARD_DATABASE_URL"])
-    snapshots = store.load([d.isoformat() for d in days])
+    with measure_source("postgres.snapshots"):
+        snapshots = store.load([d.isoformat() for d in days[:-1]])
+    # В полночь предыдущий день уже завершён, но snapshotter ждёт запаздывающие данные до 00:15.
+    if len(days) > 1 and days[-2].isoformat() not in snapshots:
+        raise PreviousDayPending
     today = days[-1].isoformat()
     raw = collect_raw(*utc_bounds([days[-1], days[-1]]))
-    first_turn = langfuse_first_turns(*_langfuse_config(), *utc_bounds([days[0], days[-1]]), raw["excluded"])
+    with measure_source("langfuse.first_turns"):
+        first_turn = langfuse_first_turns(*_langfuse_config(), *utc_bounds([days[0], days[-1]]), raw["excluded"])
     metrics = metrics_by_day(**raw, first_turn=first_turn).get(today) or ZERO_METRICS
-    snapshots[today] = {**metrics, "total_users": store.total_before(today) + metrics["new_users"]}
-    return build_report(days, snapshots, now, store.tool_recovery())
+    with measure_source("postgres.totals_and_recovery"):
+        snapshots[today] = {**metrics, "total_users": store.total_before(today) + metrics["new_users"]}
+        recovery = store.tool_recovery()
+    return build_report(days, snapshots, now, recovery)
 
 
 class ReportCache:
-    """Один пересчёт в час на весь процесс; пока идёт пересчёт, остальные ждут его же результата."""
+    """Фоновый расчёт и короткая блокировка только на чтении и публикации готового отчёта."""
 
     def __init__(self, compute: Callable[[datetime], dict], ttl: float = CACHE_SECONDS,
-                 clock: Callable[[], float] = time.monotonic, now: Callable[[], datetime] = lambda: datetime.now(UTC)):
-        self._compute, self._ttl, self._clock, self._now = compute, ttl, clock, now
+                 now: Callable[[], datetime] = lambda: datetime.now(UTC)):
+        self._compute, self._ttl, self._now = compute, ttl, now
         self._lock = threading.Lock()
         self._report: dict | None = None
-        self._at = 0.0
 
-    def get(self) -> dict:
+    def get(self) -> dict | None:
         with self._lock:
-            fresh = self._report is not None and self._clock() - self._at < self._ttl
-            # Сутки сменились — прошлый период уже не тот, пересчитываем сразу.
-            same_period = self._report is not None and self._report["period"]["to"] == period_days(self._now())[-1].isoformat()
-            if fresh and same_period:
-                return self._report
-            try:
-                self._report = self._compute(self._now())
-                self._at = self._clock()
-            except Exception:  # любой сбой хранилища: отдаём прошлое
-                log.exception("пересчёт не удался")
-                if self._report is None:
-                    raise
-                # Отдаём последнее удачное, а не ошибку: следующий запрос попробует снова.
             return self._report
+
+    def run_forever(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            at = self._now()
+            started = time.monotonic()
+            try:
+                report = self._compute(at)
+            except PreviousDayPending:
+                delay = CACHE_RETRY_SECONDS
+            except Exception as exc:
+                # Сообщения драйверов могут содержать адреса и детали запросов.
+                log.error("пересчёт отчёта не удался (%s), %.2f с",
+                          type(exc).__name__, time.monotonic() - started)
+                delay = CACHE_RETRY_SECONDS
+            else:
+                with self._lock:
+                    self._report = report
+                log.info("отчёт опубликован, пересчёт занял %.2f с", time.monotonic() - started)
+                delay = self._ttl
+
+            midnight = at.astimezone(MSK).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+            until_midnight = (midnight - self._now()).total_seconds()
+            stop.wait(max(0.0, min(delay, until_midnight)))
 
 
 # ---------- доступ ----------
@@ -1010,7 +1043,7 @@ ul {{ padding-left:18px; }} li {{ margin:4px 0; }}
 </style></head>
 <body><main>
 <h1>Слышу Рядом — метрики</h1>
-<div class="muted">{period}, сутки по Москве · обновлено {html.escape(report["updated_at"][11:16])} МСК {report["updated_at"][8:10]}.{report["updated_at"][5:7]} · * текущие сутки — предварительные данные</div>
+<div class="muted">{period}, сутки по Москве · обновлено {html.escape(report["updated_at"][11:16])} МСК {report["updated_at"][8:10]}.{report["updated_at"][5:7]} · * последние сутки отчёта — предварительные данные</div>
 <div class="kpi">
 <div><span class="muted">DAU в среднем за сутки</span><b>{f"{avg_dau:.1f}".replace(".", ",")}</b></div>
 <div><span class="muted">Новых за период по первому сообщению</span><b>{total_new}</b></div>
@@ -1110,10 +1143,13 @@ class Handler(BaseHTTPRequestHandler):
                 log.warning("неверный вход с %s", ip)
             return self._send(401, "Нужен вход".encode(), "text/plain; charset=utf-8",
                               {"WWW-Authenticate": 'Basic realm="ryadom-dashboard", charset="UTF-8"'})
-        try:
-            report = CACHE.get()
-        except Exception:  # noqa: BLE001 (без данных — 503, а не обрыв соединения)
-            return self._send(503, "Данные временно недоступны".encode(), "text/plain; charset=utf-8")
+        report = CACHE.get()
+        if report is None:
+            headers = {"Retry-After": str(CACHE_RETRY_SECONDS)}
+            message = "Отчёт ещё недоступен. Повторите запрос через минуту."
+            if path == "/dashboard/api":
+                return self._send_metrics_json(503, {"error": message}, headers)
+            return self._send(503, message.encode(), "text/plain; charset=utf-8", headers)
         if path == "/dashboard/api":
             return self._send(200, json.dumps(report, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         cohorts = None
@@ -1162,8 +1198,14 @@ def main() -> None:
     export.ensure_schema()
     server.daily_metrics = export
     threading.Thread(target=export.run_forever, args=(900, CLOSE_HOUR, CLOSE_MINUTE), daemon=True).start()
+    stop_report = threading.Event()
+    threading.Thread(target=CACHE.run_forever, args=(stop_report,), daemon=True, name="report-cache").start()
     log.info("слушаю :%s", port)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        stop_report.set()
+        server.server_close()
 
 
 if __name__ == "__main__":

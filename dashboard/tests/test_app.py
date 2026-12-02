@@ -5,9 +5,14 @@
 """
 
 import base64
+import http.client
+import json
 import sys
-from datetime import UTC, date, datetime
+import threading
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -545,7 +550,7 @@ def test_report_combines_snapshots_with_preliminary_today(monkeypatch):
 
 def test_report_today_without_activity_keeps_total_from_snapshots(monkeypatch):
     # Пустые сырые данные текущих суток — не нули вместо итога: total_users повторяет последний снимок.
-    store = FakeStore([snapshot_row("2026-11-09", new_users=5, total_users=42)])
+    store = FakeStore([snapshot_row("2026-11-10", new_users=5, total_users=42)])
     monkeypatch.setattr(app, "PgSnapshotStore", lambda dsn: store)
     monkeypatch.setattr(app, "collect_raw", lambda since, until: empty_raw())
     monkeypatch.setattr(app, "langfuse_first_turns", lambda *args: {})
@@ -555,6 +560,15 @@ def test_report_today_without_activity_keeps_total_from_snapshots(monkeypatch):
     report = app.compute_report(NOW)
     assert report["days"][-1]["total_users"] == 42
     assert report["days"][-1]["dau"] == 0
+
+
+def test_report_waits_for_previous_day_snapshot_before_collecting_live_data(monkeypatch):
+    # PROTEUS-405 / REQ-OBS-06, OpenSpec «Источник отвечает медленно».
+    store = FakeStore([snapshot_row("2026-11-09", new_users=5, total_users=42)])
+    monkeypatch.setattr(app, "PgSnapshotStore", lambda _: store)
+    monkeypatch.setenv("DASHBOARD_DATABASE_URL", "postgres://dashboard")
+    with pytest.raises(app.PreviousDayPending):
+        app.compute_report(NOW)
 
 
 def test_report_today_merges_db_and_langfuse(monkeypatch):
@@ -724,53 +738,149 @@ def test_page_shows_six_metrics_and_since_dates(monkeypatch):
     assert "users_total" not in page and "llm_calls" not in page and "active_users" not in page
 
 
-def test_cache_recomputes_once_per_hour_and_on_a_new_day():
-    # openspec/changes/update-sber500-dashboard-metrics, «Повторные открытия»: хранилище снимков
-    # запрашивается не чаще раза в час.
-    calls = []
-    clock = [0.0]
-    now = [datetime(2026, 11, 11, 9, tzinfo=UTC)]
+def test_cache_recomputes_once_per_hour_and_on_a_new_moscow_day():
+    # PROTEUS-405 / REQ-OBS-06, OpenSpec «Вход и нагрузка».
+    now = datetime(2026, 11, 11, 19, 30, tzinfo=UTC)  # 22:30 МСК
+    calls, delays = [], []
 
     def compute(at):
         calls.append(at)
         return app.build_report(app.period_days(at), {}, at)
 
-    cache = app.ReportCache(compute, ttl=3600, clock=lambda: clock[0], now=lambda: now[0])
-    cache.get()
-    clock[0] = 3599
-    cache.get()
-    assert len(calls) == 1
-    clock[0] = 3601
-    cache.get()
-    assert len(calls) == 2
-    now[0] = datetime(2026, 11, 12, 9, tzinfo=UTC)  # новые сутки — сразу пересчёт
-    cache.get()
-    assert len(calls) == 3
+    cache = app.ReportCache(compute, now=lambda: now)
+
+    class Schedule:
+        def is_set(self):
+            return len(delays) == 3
+
+        def wait(self, seconds):
+            nonlocal now
+            delays.append(seconds)
+            now += timedelta(seconds=seconds)
+            first = cache.get()
+            assert cache.get() is first
+            assert len(calls) == len(delays)
+
+    cache.run_forever(Schedule())
+    assert delays == [3600, 1800, 3600]
+    assert [app.msk_day(at.isoformat()) for at in calls] == ["2026-11-11", "2026-11-11", "2026-11-12"]
+    assert cache.get()["period"]["to"] == "2026-11-12"
 
 
-def test_cache_keeps_last_good_report_when_store_fails():
-    # openspec/changes/update-sber500-dashboard-metrics, «Источник недоступен»: при сбое чтения хранилища
-    # отдаётся прошлый результат, а без прошлого — исключение (HTTP-слой ответит 503).
-    clock = [0.0]
-    state = {"fail": False}
+def test_cache_keeps_last_good_report_when_store_fails(caplog):
+    # PROTEUS-405 / REQ-OBS-06, OpenSpec «Источник недоступен».
+    calls, delays = [], []
+    good = app.build_report(app.period_days(NOW), {}, NOW)
 
     def compute(at):
-        if state["fail"]:
-            raise RuntimeError("база недоступна")
-        return app.build_report(app.period_days(at), {}, at)
+        calls.append(at)
+        if len(calls) != 2:
+            raise RuntimeError("private source detail")
+        return good
 
-    now = datetime(2026, 11, 11, 9, tzinfo=UTC)
-    cache = app.ReportCache(compute, ttl=10, clock=lambda: clock[0], now=lambda: now)
-    good = cache.get()
-    state["fail"], clock[0] = True, 100
-    assert cache.get() is good
-    cold = app.ReportCache(compute, ttl=10, clock=lambda: clock[0], now=lambda: now)
-    try:
-        cold.get()
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("холодный старт без хранилища должен падать (HTTP-слой отвечает 503)")
+    cache = app.ReportCache(compute, now=lambda: NOW)
+
+    class Schedule:
+        def is_set(self):
+            return len(delays) == 3
+
+        def wait(self, seconds):
+            delays.append(seconds)
+            assert cache.get() is (None if len(delays) == 1 else good)
+
+    cache.run_forever(Schedule())
+    assert delays == [app.CACHE_RETRY_SECONDS, app.CACHE_SECONDS, app.CACHE_RETRY_SECONDS]
+    assert "RuntimeError" in caplog.text
+    assert "private source detail" not in caplog.text
+
+
+def test_dashboard_http_does_not_wait_for_refresh(monkeypatch):
+    # PROTEUS-405 / REQ-OBS-06, OpenSpec «Источник отвечает медленно» и «Пустой кэш».
+    first_started, first_done = threading.Event(), threading.Event()
+    refresh_started, refresh_done = threading.Event(), threading.Event()
+    idle, stop = threading.Event(), threading.Event()
+    calls = []
+    first_at = datetime(2026, 11, 11, 20, 59, tzinfo=UTC)
+    now = first_at
+    next_at = first_at + timedelta(minutes=1)
+    first_report = app.build_report(app.period_days(first_at), {}, first_at)
+    next_report = app.build_report(app.period_days(next_at), {}, next_at)
+
+    def compute(at):
+        calls.append(at)
+        if at == first_at:
+            first_started.set()
+            assert first_done.wait(5)
+            return first_report
+        refresh_started.set()
+        assert refresh_done.wait(5)
+        return next_report
+
+    class Schedule:
+        def is_set(self):
+            return stop.is_set()
+
+        def wait(self, seconds):
+            nonlocal now
+            if len(calls) == 1:
+                assert seconds == 60
+                now = next_at
+            else:
+                idle.set()
+                stop.wait()
+
+    cache = app.ReportCache(compute, now=lambda: now)
+    monkeypatch.setattr(app, "CACHE", cache)
+    monkeypatch.setattr(app, "USER", "fixture")
+    monkeypatch.setattr(app, "PASSWORD", "local-fixture")
+
+    class Export:
+        def report(self, *_):
+            return {"data": []}
+
+    with app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as server:
+        server.daily_metrics = Export()
+        http_thread = threading.Thread(target=server.serve_forever)
+        worker = threading.Thread(target=cache.run_forever, args=(Schedule(),))
+        http_thread.start()
+        worker.start()
+        connection = http.client.HTTPConnection(*server.server_address, timeout=1)
+
+        def get(path, authorized=True):
+            headers = {"Authorization": basic("fixture", "local-fixture")} if authorized else {}
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader("Retry-After"), response.read().decode()
+
+        try:
+            assert first_started.wait(2)
+            assert get("/dashboard", authorized=False)[0] == 401
+            for path in ("/dashboard", "/dashboard/api"):
+                status, retry_after, body = get(path)
+                assert (status, retry_after) == (503, str(app.CACHE_RETRY_SECONDS))
+                assert "Отчёт ещё недоступен" in body
+            assert calls == [first_at]
+
+            first_done.set()
+            assert refresh_started.wait(2)
+            assert json.loads(get("/dashboard/api")[2]) == first_report
+            status, _, page = get("/dashboard")
+            assert status == 200 and "05.11–11.11.2026" in page and "23:59 МСК" in page
+            assert calls == [first_at, next_at]
+
+            refresh_done.set()
+            assert idle.wait(2)
+            assert json.loads(get("/dashboard/api")[2]) == next_report
+            status, _, page = get("/dashboard")
+            assert status == 200 and "05.11–12.11.2026" in page and "00:00 МСК" in page
+        finally:
+            stop.set()
+            first_done.set()
+            refresh_done.set()
+            connection.close()
+            server.shutdown()
+            worker.join(timeout=2)
+            http_thread.join(timeout=2)
 
 
 def test_credentials():
